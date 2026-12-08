@@ -103,12 +103,14 @@ Each connector will define its position from the fields it already uses to resum
 |---|---|---|
 | PostgreSQL | `lsn` + `lsn_events_processed` | `lsn_proc`, `lsn_commit`, `xmin`, `txId` |
 | MySQL / MariaDB | GTID if present, binlog file + event position + row | `server_id`, `ts_sec` |
-| SQL Server | `commit_lsn` + `change_lsn` + `event_serial_no` | |
+| SQL Server | `commit_lsn` + `change_lsn` + `command_id` if present + `event_serial_no` | |
 | Oracle LogMiner | the commit SCN of the event's transaction + `txId` + `txSeq` | `scn` (the low watermark) |
 | Oracle OLR | `scn` + `scn_idx` | |
 | Oracle XStream | `lcr_position` | |
 | MongoDB | the resume token of the event | |
 | Db2, Informix, Vitess, Spanner, IBM i, Ingres | to be defined per connector, from the survey in debezium/dbz#3277 | |
+
+The InnoDB-based binary log of MariaDB 12.3 (`.ibb` files) reports the position of every event as 0, so file, position and row can't tell apart the events of a transaction. The MySQL / MariaDB connector will publish no position when the event position is 0, and those events stay at-least-once. A wrong position could make a sink skip an event it never wrote, so no position is the safe choice.
 
 Cassandra doesn't dispatch through `EventDispatcher` and would need its own change.
 
@@ -248,15 +250,15 @@ sequenceDiagram
 ### Implementation steps
 
 1. **Commit payload.** `offsetsCommitted(CommittedOffsets)` and `CommitTrackingOffsetStorageWriter` (debezium/debezium#8596, debezium/dbz#3265).
-2. **Event position core.** `OffsetContext#getEventPosition()`, `event.position.enabled`, the header and the consumer accessors (debezium/dbz#3277, draft ready).
+2. **Event position core.** `OffsetContext#getEventPosition()`, `event.position.enabled`, the header and the consumer accessors (debezium/dbz#3277, debezium/debezium#8602).
 3. **Connector positions.** One PR per connector, each with a restart test:
-   - PostgreSQL (draft ready);
-   - MySQL and MariaDB (in progress);
-   - SQL Server;
+   - PostgreSQL (debezium/debezium#8603);
+   - MySQL and MariaDB (debezium/debezium#8604);
+   - SQL Server (debezium/debezium#8607);
    - Oracle (LogMiner, OLR, XStream), with the Oracle maintainers;
    - MongoDB;
    - then the others.
-4. **Quarkus.** `OffsetsCommittedEvent` with `CommittedOffsets` (debezium/debezium-quarkus#106), and `BatchEvent#eventPosition()`.
+4. **Quarkus.** `OffsetsCommittedEvent` with `CommittedOffsets` (debezium/debezium-quarkus#106), `BatchEvent#eventPosition()` (debezium/debezium-quarkus#107), and the docs of the event (debezium/debezium#8605).
 5. **Zerobus sink.** Use the positions, prune exactly on commit, and lift `tasks.max=1` (debezium/debezium-server#362, debezium/dbz#3266).
 6. **Commit participants.** The `CommitParticipant` SPI, with checkpoint storage, carry-forward and restore in the engine.
 7. **Transactional sinks.** `TransactionalOffsetStore` in the Kafka and JDBC offset stores, then Kafka transactions in the Kafka sink (debezium/dbz#1677) and the JDBC sink with its offsets in the target database, on top of step 6.
@@ -302,7 +304,7 @@ Each question comes with what this document proposes. The maintainers can confir
 2. @jpechane, **the offset format and debezium/dbz#1677.** Proposal: checkpoints in the same offset entry, under `__debezium.commit.`, since it's the only layout that is atomic in every offset store. For debezium/dbz#1677, the Kafka sink would be a transactional participant (2.3) that shares its producer with the Kafka offset store. Does this fit the design discussed there?
 3. @vjuranek, **delegating the offsets to the sink.** Proposal: the offset store joins the sink's transaction (2.3), rather than the sink replacing the offset store (see *Rejected Alternatives*). Participants would be registered on `DebeziumEngine.Builder`, so embedded engine users get them too, and the Quarkus extension would register its CDI beans through it. Is this the delegation you had in mind?
 4. **The default of `event.position.enabled`.** Proposal: it stays off, in 4.0 too, and a sink that needs it fails at start when it is off. Otherwise every Kafka record would get a header that Kafka Connect users don't need, since KIP-618 covers them.
-5. **MySQL and MariaDB with GTIDs.** Proposal: `binlog1` keeps the binlog file and position, so a failover leads to duplicates, never loss. A position with only the GTID and the event and row within the transaction would survive a failover. It would come as `binlog2`, and only after a failover test shows that a replica writes the same events: row events can be split differently on another server, for example with another `binlog_row_event_max_size`.
+5. **MySQL and MariaDB with GTIDs.** Proposal: `binlog1` keeps the binlog file and position, so a failover leads to duplicates, never loss. A position with only the GTID and the event and row within the transaction would survive a failover. It would come as `binlog2`, and only after a failover test shows that a replica writes the same events: row events can be split differently on another server, for example with another `binlog_row_event_max_size`. The same GTID and the event and row within the transaction would also give a position to the InnoDB-based binary log of MariaDB, which has none today.
 6. **Commit ids across restarts.** Proposal: no. An idempotent participant would recognize its state through the restored checkpoint, and a transactional one through its transaction, which is committed or aborted as a whole. Ids only order the commits of one engine run.
 
 ## References
