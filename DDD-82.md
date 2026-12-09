@@ -105,7 +105,7 @@ Each connector will define its position from the fields it already uses to resum
 | MySQL / MariaDB | GTID if present, binlog file + event position + row | `server_id`, `ts_sec` |
 | SQL Server | `commit_lsn` + `change_lsn` + `command_id` if present + `event_serial_no` | |
 | Oracle LogMiner | the commit SCN of the event's transaction + `txId` + `txSeq` | `scn` (the low watermark) |
-| Oracle OLR | `scn` + `scn_idx` | |
+| Oracle OLR | `scn` + `scn_idx` + `txId` | |
 | Oracle XStream | `lcr_position` | |
 | MongoDB | the resume token of the event | |
 | Db2, Informix, Vitess, Spanner, IBM i, Ingres | to be defined per connector, from the survey in debezium/dbz#3277 | |
@@ -255,12 +255,12 @@ sequenceDiagram
    - PostgreSQL (debezium/debezium#8603);
    - MySQL and MariaDB (debezium/debezium#8604);
    - SQL Server (debezium/debezium#8607);
-   - Oracle (LogMiner, OLR, XStream), with the Oracle maintainers;
-   - MongoDB;
+   - Oracle (LogMiner, OLR, XStream), with the Oracle maintainers (debezium/debezium#8611);
+   - MongoDB (debezium/debezium#8610);
    - then the others.
 4. **Quarkus.** `OffsetsCommittedEvent` with `CommittedOffsets` (debezium/debezium-quarkus#106), `BatchEvent#eventPosition()` (debezium/debezium-quarkus#107), and the docs of the event (debezium/debezium#8605).
 5. **Zerobus sink.** Use the positions, prune exactly on commit, and lift `tasks.max=1` (debezium/debezium-server#362, debezium/dbz#3266).
-6. **Commit participants.** The `CommitParticipant` SPI, with checkpoint storage, carry-forward and restore in the engine.
+6. **Commit participants.** The `CommitParticipant` SPI, with checkpoint storage, carry-forward and restore in the engine (debezium/debezium#8612).
 7. **Transactional sinks.** `TransactionalOffsetStore` in the Kafka and JDBC offset stores, then Kafka transactions in the Kafka sink (debezium/dbz#1677) and the JDBC sink with its offsets in the target database, on top of step 6.
 
 Steps 1–5 give idempotent sinks exactly-once and don't depend on step 6. Steps 6 and 7 can run in parallel with them.
