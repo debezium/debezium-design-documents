@@ -148,16 +148,16 @@ The callback will be the last step of a general commit boundary:
 interface CommitParticipant {
     String name();
 
-    /** Called before the offsets are flushed: flush pending writes; return the checkpoint to store, or empty. */
+    /** Called before the offsets are flushed: flush pending writes; return the checkpoint to store, or empty to keep the last one. */
     Optional<Map<String, ?>> prepare(long commitId) throws Exception;
 
     /** The offsets and checkpoints are stored. */
     void committed(CommittedOffsets committed);
 
-    /** The commit failed after prepare(); nothing was stored. */
+    /** The commit failed after prepare(). The offsets are not stored, unless the store timed out after writing them. */
     void aborted(long commitId, Throwable cause);
 
-    /** On start, the checkpoint stored with the offset of a source partition. */
+    /** The checkpoint stored with the offset of a source partition, when the connector first reads that offset. */
     void restored(Map<String, ?> sourcePartition, Map<String, ?> checkpoint);
 }
 ```
@@ -179,16 +179,35 @@ How the checkpoints are stored:
 
 #### 2.3 Transactional participants
 
-A transactional sink can do better than a checkpoint: it can write the source offsets in the same transaction as its data, so that after a crash either both are there or neither is. This is the idea of letting the engine delegate storing the offsets to the sink. The design will do it by letting the offset store join the sink's transaction, not by making the sink the offset store:
+A transactional sink can do better than a checkpoint: it can write the source offsets in the same transaction as its data, so that after a crash either both are there or neither is. This is the idea of letting the engine delegate storing the offsets to the sink. The design will do it by letting the offset store join the sink's transaction, not by making the sink the offset store.
+
+The offsets reach the store already serialized by the store's writer: `DefaultOffsetStorageWriter` serializes them with Jackson, and `KafkaConnectOffsetStorageWriterAdapter` with Kafka Connect's `JsonConverter`. The store's reader finds an offset by the bytes of its key, so only the writer can serialize them the same way. The engine never holds the serialized offsets. So the store will join the transaction through its writer:
 
 ```java
-/** An offset store whose writes can join the transaction of a commit participant. */
+/** An offset store whose writer can write the offsets in the transaction of a commit participant. */
 interface TransactionalOffsetStore<T> extends OffsetStore {
-    /** Writes the offsets in the given transaction, without committing it. */
-    void set(Map<ByteBuffer, ByteBuffer> values, T transaction);
+    /** The type of transaction it can join, checked against the participant's at start. */
+    Class<T> transactionType();
+
+    @Override
+    TransactionalOffsetStorageWriter<T> createWriter(String namespace);
+}
+
+interface TransactionalOffsetStorageWriter<T> extends OffsetStorageWriter {
+    /** Serializes the offsets of this flush, like doFlush(), and writes them in the transaction without committing it. */
+    void doFlush(T transaction) throws Exception;
+
+    /** The transaction was committed: the flush is complete. */
+    void flushCommitted();
+
+    /** The transaction was aborted: the offsets of this flush go back to the next one, as with cancelFlush(). */
+    void flushAborted();
 }
 
 interface TransactionalCommitParticipant<T> extends CommitParticipant {
+    /** The type of its transaction. */
+    Class<T> transactionType();
+
     /** The transaction that holds the data written since the last commit. */
     T transaction(long commitId);
 
@@ -199,12 +218,13 @@ interface TransactionalCommitParticipant<T> extends CommitParticipant {
 
 A commit with a transactional participant will run these steps:
 1. `prepare()`: the sink writes its pending data in its open transaction.
-2. The engine writes the offsets with `TransactionalOffsetStore.set(values, participant.transaction(commitId))`.
-3. `commit()`: the data and the offsets are committed together.
-4. `committed()` is called. If a step before `commit()` fails, `aborted()` is called and the sink aborts the transaction. Then neither the data nor the offsets are stored, and the records are sent again.
+2. The engine calls `beginFlush()` and then `doFlush(participant.transaction(commitId))` on the store's writer, which writes the serialized offsets in the transaction.
+3. `commit()`: the data and the offsets are committed together. The engine calls `flushCommitted()`.
+4. `committed()` is called. If a step before `commit()` fails, the sink aborts the transaction, and the engine calls `flushAborted()` and `aborted()`. Then neither the data nor the offsets are stored, and the records are sent again.
 
 Rules:
-- An engine will accept at most one transactional participant, since one transaction can't span two destinations. It will fail at start if it has a second one, or if the configured offset store can't join the participant's transaction.
+- An engine will accept at most one transactional participant, since one transaction can't span two destinations. It will fail at start if it has a second one, if the configured offset store isn't a `TransactionalOffsetStore`, or if the store's `transactionType()` can't take the participant's transaction.
+- The SPI will come with its first real store and sink, the Kafka ones of debezium/dbz#1677, and its fencing test, not on its own: an SPI tested only with a stand-in store would miss what the real stores need.
 - **Kafka** (debezium/dbz#1677): the Kafka sink and the Kafka offset store will share one transactional producer, which will be the transaction. The Kafka offset store is Kafka Connect's `KafkaOffsetBackingStore`, so Debezium will need a store of its own around it that accepts the producer. A `transactional.id` per engine will fence a zombie instance, and the store will read the offsets with `read_committed`, as in KIP-618.
 - **JDBC:** with `JdbcOffsetBackingStore` configured on the target database, the transaction will be the sink's `java.sql.Connection`.
 - Reads will stay with the offset store. On start, the engine will read the offsets as it does today, so the tooling and signals that work on the offset store keep working, and the sink needs no restore logic.
@@ -261,7 +281,7 @@ sequenceDiagram
 4. **Quarkus.** `OffsetsCommittedEvent` with `CommittedOffsets` (debezium/debezium-quarkus#106), `BatchEvent#eventPosition()` (debezium/debezium-quarkus#107), and the docs of the event (debezium/debezium#8605).
 5. **Zerobus sink.** Use the positions, prune exactly on commit, and lift `tasks.max=1` (debezium/debezium-server#362, debezium/dbz#3266).
 6. **Commit participants.** The `CommitParticipant` SPI, with checkpoint storage, carry-forward and restore in the engine (debezium/debezium#8612).
-7. **Transactional sinks.** `TransactionalOffsetStore` in the Kafka and JDBC offset stores, then Kafka transactions in the Kafka sink (debezium/dbz#1677) and the JDBC sink with its offsets in the target database, on top of step 6.
+7. **Transactional sinks.** `TransactionalOffsetStore` and its writer, together with the Kafka offset store and Kafka transactions in the Kafka sink (debezium/dbz#1677), then the JDBC offset store and the JDBC sink with its offsets in the target database, on top of step 6.
 
 Steps 1–5 give idempotent sinks exactly-once and don't depend on step 6. Steps 6 and 7 can run in parallel with them.
 
@@ -285,7 +305,7 @@ Steps 1–5 give idempotent sinks exactly-once and don't depend on step 6. Steps
 - **The sink skips replayed events by count.** A sink would store how many events it wrote after a commit and skip that many on restart. It depends on the source replaying exactly the same events in the same order. It skips the wrong events silently when filters, SMTs or the table list change between runs, or after an offset reset.
 - **`EventMetadataProvider.getEventSourcePosition`.** It only feeds metrics, and it isn't unique: Oracle returns only `scn`.
 - **`markBatchFinished()` returning a boolean.** This breaks existing `RecordCommitter` implementations, and a boolean can't tell what a shared flush stored.
-- **The sink is the offset store.** The sink would implement the offset store and write the offsets with its data. Every sink would have to reimplement reading the offsets, which the engine needs before the sink starts, and the tooling that works on the offset store would not see them. It would also still need the commit boundary to know which offsets to store, since the tasks share one writer. Letting the existing Kafka and JDBC stores join the sink's transaction (2.3) gives the same atomicity with one new method per store.
+- **The sink is the offset store.** The sink would implement the offset store and write the offsets with its data. Every sink would have to reimplement reading the offsets, which the engine needs before the sink starts, and the tooling that works on the offset store would not see them. It would also still need the commit boundary to know which offsets to store, since the tasks share one writer. Letting the existing Kafka and JDBC stores join the sink's transaction through their writers (2.3) gives the same atomicity, and the offsets stay serialized the way the store reads them.
 - **A separate offset entry for sink checkpoints.** Writing it is not atomic with the source offset in the Redis and NATS stores.
 
 ## Risks
