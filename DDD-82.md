@@ -220,12 +220,13 @@ A commit with a transactional participant will run these steps:
 1. `prepare()`: the sink writes its pending data in its open transaction.
 2. The engine calls `beginFlush()` and then `doFlush(participant.transaction(commitId))` on the store's writer, which writes the serialized offsets in the transaction.
 3. `commit()`: the data and the offsets are committed together. The engine calls `flushCommitted()`.
-4. `committed()` is called. If a step before `commit()` fails, the sink aborts the transaction, and the engine calls `flushAborted()` and `aborted()`. Then neither the data nor the offsets are stored, and the records are sent again.
+4. `committed()` is called. If a step fails after the transactional participant was prepared, the engine calls `flushAborted()` and `aborted()`, in which the sink aborts the transaction if it's still open.
+5. When `commit()` itself fails, the engine can't tell whether the transaction was stored. So after any such failure, the engine will make no more commits, not even when it stops, and will fail. When it starts again, the connector resumes from the stored offsets, and the records whose data wasn't stored are sent again.
 
 Rules:
 - An engine will accept at most one transactional participant, since one transaction can't span two destinations. It will fail at start if it has a second one, if the configured offset store isn't a `TransactionalOffsetStore`, or if the store's `transactionType()` can't take the participant's transaction.
-- The SPI will come with its first real store and sink, the Kafka ones of debezium/dbz#1677, and its fencing test, not on its own: an SPI tested only with a stand-in store would miss what the real stores need.
-- **Kafka** (debezium/dbz#1677): the Kafka sink and the Kafka offset store will share one transactional producer, which will be the transaction. The Kafka offset store is Kafka Connect's `KafkaOffsetBackingStore`, so Debezium will need a store of its own around it that accepts the producer. A `transactional.id` per engine will fence a zombie instance, and the store will read the offsets with `read_committed`, as in KIP-618.
+- The SPI will come with its first real store, the Kafka offset store, and will be tested with a real Kafka transaction: commit, abort and fencing (debezium/debezium#8622). An SPI tested only with a stand-in store would miss what the real stores need. The Kafka sink follows in debezium/dbz#1677.
+- **Kafka** (debezium/dbz#1677): the Kafka sink and the Kafka offset store will share one transactional producer, which will be the transaction. The Kafka offset store is Kafka Connect's `KafkaOffsetBackingStore`, so Debezium will need a store of its own around it that writes the offsets with the producer of the transaction, to the partition that `KafkaOffsetBackingStore` would choose for the key. A `transactional.id` per engine will fence a zombie instance, and the store will read the offsets with `read_committed`, as in KIP-618.
 - **JDBC:** with `JdbcOffsetBackingStore` configured on the target database, the transaction will be the sink's `java.sql.Connection`.
 - Reads will stay with the offset store. On start, the engine will read the offsets as it does today, so the tooling and signals that work on the offset store keep working, and the sink needs no restore logic.
 
@@ -281,7 +282,7 @@ sequenceDiagram
 4. **Quarkus.** `OffsetsCommittedEvent` with `CommittedOffsets` (debezium/debezium-quarkus#106), `BatchEvent#eventPosition()` (debezium/debezium-quarkus#107), and the docs of the event (debezium/debezium#8605).
 5. **Zerobus sink.** Use the positions, prune exactly on commit, and lift `tasks.max=1` (debezium/debezium-server#362, debezium/dbz#3266).
 6. **Commit participants.** The `CommitParticipant` SPI, with checkpoint storage, carry-forward and restore in the engine (debezium/debezium#8612).
-7. **Transactional sinks.** `TransactionalOffsetStore` and its writer, together with the Kafka offset store and Kafka transactions in the Kafka sink (debezium/dbz#1677), then the JDBC offset store and the JDBC sink with its offsets in the target database, on top of step 6.
+7. **Transactional sinks.** `TransactionalOffsetStore` and its writer, together with the Kafka offset store (debezium/debezium#8622), then Kafka transactions in the Kafka sink (debezium/dbz#1677), then the JDBC offset store and the JDBC sink with its offsets in the target database, on top of step 6.
 
 Steps 1–5 give idempotent sinks exactly-once and don't depend on step 6. Steps 6 and 7 can run in parallel with them.
 
